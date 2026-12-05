@@ -1,0 +1,6 @@
+{
+  "name": "LAYARKU RECORDER",
+  "description": "Aplikasi perekam layar laptop profesional untuk Web App dan Windows Desktop (Electron).",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": []
+}
