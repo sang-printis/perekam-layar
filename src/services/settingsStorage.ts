@@ -6,7 +6,7 @@ const CONFIG_STORAGE_KEY = 'layarku_recorder_config_v1';
 export const DEFAULT_RECORDER_SETTINGS: RecorderSettings = {
   resolution: '1080p',
   fps: 30,
-  preferredMimeType: 'video/webm;codecs=vp9,opus',
+  preferredMimeType: 'video/webm;codecs=vp8,opus',
   audioQuality: 'high',
   countdownSeconds: 3,
   defaultPipPosition: 'bottom-right',

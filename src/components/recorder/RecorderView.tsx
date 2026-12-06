@@ -4,6 +4,7 @@ import {
   AppWindow,
   CheckCircle2,
   Download,
+  ExternalLink,
   Film,
   FolderOpen,
   Globe,
@@ -49,6 +50,7 @@ interface RecorderViewProps {
   statusNotice: string | null;
   lastSavedId: string | null;
   latestPreview: LatestRecordingPreview | null;
+  displayCaptureBlockedInIframe?: boolean;
   electronSources: DesktopCaptureSource[];
   onUpdateConfig: (patch: Partial<RecorderConfig>) => void;
   onUpdateSettings: (patch: Partial<RecorderSettings>) => void;
@@ -85,6 +87,7 @@ export function RecorderView({
   statusNotice,
   lastSavedId,
   latestPreview,
+  displayCaptureBlockedInIframe = false,
   electronSources,
   onUpdateConfig,
   onUpdateSettings,
@@ -156,6 +159,30 @@ export function RecorderView({
 
   return (
     <div className="space-y-5">
+      {/* Iframe Permissions-Policy banner when opened inside restricted Preview iframe */}
+      {displayCaptureBlockedInIframe && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
+        >
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <AlertCircle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" />
+            <span>
+              Mode Preview ini memblokir izin tangkapan layar browser (<code className="font-mono text-amber-100">display-capture</code>). Buka aplikasi di tab baru untuk menggunakan perekam layar.
+            </span>
+          </div>
+          <a
+            href={typeof window !== 'undefined' ? window.location.href : '#'}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors whitespace-nowrap"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            <span>Buka di Tab Baru</span>
+          </a>
+        </div>
+      )}
+
       {/* Error banner */}
       {recorderError && (
         <div

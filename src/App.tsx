@@ -89,6 +89,7 @@ export default function App() {
     statusNotice,
     lastSavedId,
     latestPreview,
+    displayCaptureBlockedInIframe,
     clearError: clearRecorderError,
     clearStatusNotice,
     dismissLatestPreview,
@@ -404,6 +405,7 @@ export default function App() {
                     statusNotice={statusNotice}
                     lastSavedId={lastSavedId}
                     latestPreview={latestPreview}
+                    displayCaptureBlockedInIframe={displayCaptureBlockedInIframe}
                     electronSources={electronSources}
                     onUpdateConfig={handleUpdateConfig}
                     onUpdateSettings={handleUpdateSettings}

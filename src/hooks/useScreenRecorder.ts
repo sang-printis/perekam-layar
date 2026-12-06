@@ -30,6 +30,22 @@ interface UseScreenRecorderParams {
   onRecordingSaved: (recording: StoredRecording) => Promise<unknown>;
 }
 
+interface VideoFrameLike {
+  displayWidth?: number;
+  displayHeight?: number;
+  codedWidth?: number;
+  codedHeight?: number;
+  close: () => void;
+}
+
+interface MediaStreamTrackProcessorLike {
+  readable: ReadableStream<VideoFrameLike>;
+}
+
+type MediaStreamTrackProcessorConstructor = new (init: {
+  track: MediaStreamTrack;
+}) => MediaStreamTrackProcessorLike;
+
 async function waitForVideoReady(
   video: HTMLVideoElement,
   timeoutMs = 2000
@@ -55,16 +71,16 @@ async function waitForVideoReady(
   });
 }
 
-function drawCoverVideo(
+function drawCoverSource(
   ctx: CanvasRenderingContext2D,
-  video: HTMLVideoElement,
+  source: CanvasImageSource,
+  vw: number,
+  vh: number,
   dx: number,
   dy: number,
   dw: number,
   dh: number
 ) {
-  const vw = video.videoWidth;
-  const vh = video.videoHeight;
   if (!vw || !vh) return;
 
   const targetRatio = dw / dh;
@@ -83,17 +99,17 @@ function drawCoverVideo(
     sy = (vh - sh) / 2;
   }
 
-  ctx.drawImage(video, sx, sy, sw, sh, dx, dy, dw, dh);
+  ctx.drawImage(source, sx, sy, sw, sh, dx, dy, dw, dh);
 }
 
-function drawContainVideo(
+function drawContainSource(
   ctx: CanvasRenderingContext2D,
-  video: HTMLVideoElement,
+  source: CanvasImageSource,
+  vw: number,
+  vh: number,
   canvasWidth: number,
   canvasHeight: number
 ) {
-  const vw = video.videoWidth;
-  const vh = video.videoHeight;
   if (!vw || !vh) return;
 
   const scale = Math.min(canvasWidth / vw, canvasHeight / vh);
@@ -104,7 +120,7 @@ function drawContainVideo(
 
   ctx.fillStyle = '#08090C';
   ctx.fillRect(0, 0, canvasWidth, canvasHeight);
-  ctx.drawImage(video, 0, 0, vw, vh, dx, dy, dw, dh);
+  ctx.drawImage(source, 0, 0, vw, vh, dx, dy, dw, dh);
 }
 
 function resolveCanvasDimensions(
@@ -153,6 +169,35 @@ function createCompositeTicker(
   return () => window.clearInterval(timerId);
 }
 
+function createHiddenCompositorHost(): HTMLDivElement | null {
+  if (typeof document === 'undefined' || !document.body) return null;
+  const host = document.createElement('div');
+  host.setAttribute('aria-hidden', 'true');
+  host.style.cssText =
+    'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;z-index:-1;overflow:hidden;';
+  document.body.appendChild(host);
+  return host;
+}
+
+function isDisplayCaptureDisallowedByPolicy(): boolean {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return false;
+  try {
+    const doc = document as Document & {
+      permissionsPolicy?: { allowsFeature?: (feature: string) => boolean };
+      featurePolicy?: { allowsFeature?: (feature: string) => boolean };
+    };
+    if (typeof doc.permissionsPolicy?.allowsFeature === 'function') {
+      return !doc.permissionsPolicy.allowsFeature('display-capture');
+    }
+    if (typeof doc.featurePolicy?.allowsFeature === 'function') {
+      return !doc.featurePolicy.allowsFeature('display-capture');
+    }
+  } catch {
+    // Ignore policy inspection errors
+  }
+  return false;
+}
+
 export function useScreenRecorder({
   config,
   settings,
@@ -167,19 +212,22 @@ export function useScreenRecorder({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [lastSavedId, setLastSavedId] = useState<string | null>(null);
   const [latestPreview, setLatestPreview] = useState<LatestRecordingPreview | null>(null);
+  const [displayCaptureBlockedInIframe, setDisplayCaptureBlockedInIframe] = useState<boolean>(
+    () => getRuntimeEnvironment() === 'web' && isDisplayCaptureDisallowedByPolicy()
+  );
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
 
   // All recording-owned MediaStreams & resources to stop cleanly on finish/cancel
   const displayStreamRef = useRef<MediaStream | null>(null);
+  const previewStreamRef = useRef<MediaStream | null>(null);
   const micCaptureStreamRef = useRef<MediaStream | null>(null);
   const webcamCaptureStreamRef = useRef<MediaStream | null>(null);
   const canvasStreamRef = useRef<MediaStream | null>(null);
   const finalStreamRef = useRef<MediaStream | null>(null);
   const mixAudioContextRef = useRef<AudioContext | null>(null);
-  const stopCompositeTickerRef = useRef<(() => void) | null>(null);
-  const compositeVideoElsRef = useRef<HTMLVideoElement[]>([]);
+  const compositorCleanupRef = useRef<(() => void) | null>(null);
 
   const timerIntervalRef = useRef<number | null>(null);
   const countdownTimeoutRef = useRef<number | null>(null);
@@ -259,22 +307,25 @@ export function useScreenRecorder({
       countdownTimeoutRef.current = null;
     }
 
-    if (stopCompositeTickerRef.current) {
-      stopCompositeTickerRef.current();
-      stopCompositeTickerRef.current = null;
+    if (compositorCleanupRef.current) {
+      try {
+        compositorCleanupRef.current();
+      } catch {
+        // Ignore compositor cleanup errors
+      }
+      compositorCleanupRef.current = null;
     }
-
-    compositeVideoElsRef.current.forEach((videoEl) => {
-      videoEl.pause();
-      videoEl.srcObject = null;
-    });
-    compositeVideoElsRef.current = [];
 
     stopStreamTracks(finalStreamRef.current);
     finalStreamRef.current = null;
 
     stopStreamTracks(canvasStreamRef.current);
     canvasStreamRef.current = null;
+
+    if (previewStreamRef.current && previewStreamRef.current !== displayStreamRef.current) {
+      stopStreamTracks(previewStreamRef.current);
+    }
+    previewStreamRef.current = null;
 
     stopStreamTracks(displayStreamRef.current);
     displayStreamRef.current = null;
@@ -499,8 +550,8 @@ export function useScreenRecorder({
       return;
     }
 
-    const mimeType = resolveSupportedMimeType(settings.preferredMimeType);
-    if (!mimeType) {
+    const initialMimeCheck = resolveSupportedMimeType(settings.preferredMimeType, true);
+    if (!initialMimeCheck) {
       setErrorMessage(
         'Browser tidak mendukung format perekaman WebM (MediaRecorder.isTypeSupported mengembalikan false).'
       );
@@ -598,9 +649,19 @@ export function useScreenRecorder({
     } catch (err) {
       if (err instanceof DOMException) {
         if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
-          setErrorMessage(
-            'Izin perekaman layar ditolak atau jendela pemilihan sumber dibatalkan oleh pengguna.'
-          );
+          const policyBlocked =
+            isDisplayCaptureDisallowedByPolicy() ||
+            /permissions?\s*policy|feature\s*policy|disallowed/i.test(err.message || '');
+          if (policyBlocked && runtime === 'web') {
+            setDisplayCaptureBlockedInIframe(true);
+            setErrorMessage(
+              'Perekaman layar diblokir oleh batasan iframe Preview (Permissions-Policy: display-capture). Buka aplikasi ini di tab browser baru untuk merekam layar.'
+            );
+          } else {
+            setErrorMessage(
+              'Izin perekaman layar ditolak atau jendela pemilihan sumber dibatalkan oleh pengguna.'
+            );
+          }
         } else if (err.name === 'NotFoundError') {
           setErrorMessage('Tidak ditemukan sumber layar atau jendela yang dapat direkam.');
         } else if (err.name === 'NotSupportedError' || err.name === 'TypeError') {
@@ -623,8 +684,26 @@ export function useScreenRecorder({
       return;
     }
 
+    if ('contentHint' in mainVideoTrack) {
+      try {
+        mainVideoTrack.contentHint = 'motion';
+      } catch {
+        // Ignore if browser marks contentHint read-only
+      }
+    }
+
     displayStreamRef.current = displayStream;
-    setScreenPreviewStream(displayStream);
+
+    // Isolate UI preview track via clone() so mounting/unmounting <video> never interrupts recording
+    let previewStream = displayStream;
+    try {
+      const clonedPreviewTrack = mainVideoTrack.clone();
+      previewStream = new MediaStream([clonedPreviewTrack]);
+    } catch {
+      previewStream = displayStream;
+    }
+    previewStreamRef.current = previewStream;
+    setScreenPreviewStream(previewStream);
 
     const notices: string[] = [];
 
@@ -694,6 +773,15 @@ export function useScreenRecorder({
         if (audioCtx.state === 'suspended') {
           await audioCtx.resume();
         }
+        audioCtx.onstatechange = () => {
+          if (
+            audioCtx.state === 'suspended' &&
+            stateRef.current !== 'idle' &&
+            !isCancellingRef.current
+          ) {
+            void audioCtx.resume().catch(() => {});
+          }
+        };
 
         const destination = audioCtx.createMediaStreamDestination();
 
@@ -701,6 +789,13 @@ export function useScreenRecorder({
         sysGain.gain.value = 1.0;
         const micGain = audioCtx.createGain();
         micGain.gain.value = 1.0;
+
+        // Keep-alive zero-gain oscillator so MediaStreamAudioDestinationNode outputs steady clock frames
+        const keepAliveOsc = audioCtx.createOscillator();
+        const keepAliveGain = audioCtx.createGain();
+        keepAliveGain.gain.value = 0;
+        keepAliveOsc.connect(keepAliveGain).connect(destination);
+        keepAliveOsc.start();
 
         const sysSource = audioCtx.createMediaStreamSource(
           new MediaStream([systemAudioTracks[0]])
@@ -789,30 +884,205 @@ export function useScreenRecorder({
     ) {
       actuallyRecordedWebcamRef.current = true;
       const trackSettings = mainVideoTrack.getSettings();
+      const camTrack = activeWebcamStreamForRecording.getVideoTracks()[0];
 
-      const screenVideoEl = document.createElement('video');
-      screenVideoEl.srcObject = new MediaStream([mainVideoTrack]);
-      screenVideoEl.muted = true;
-      screenVideoEl.playsInline = true;
-      await screenVideoEl.play().catch(() => {});
+      const compositorHost = createHiddenCompositorHost();
+      const TrackProcessor = (
+        window as unknown as {
+          MediaStreamTrackProcessor?: MediaStreamTrackProcessorConstructor;
+        }
+      ).MediaStreamTrackProcessor;
 
-      const camVideoEl = document.createElement('video');
-      camVideoEl.srcObject = activeWebcamStreamForRecording;
-      camVideoEl.muted = true;
-      camVideoEl.playsInline = true;
-      await camVideoEl.play().catch(() => {});
+      let compositorCancelled = false;
+      const screenFrameHolder: { current: VideoFrameLike | null } = { current: null };
+      const camFrameHolder: { current: VideoFrameLike | null } = { current: null };
+      let screenVideoEl: HTMLVideoElement | null = null;
+      let camVideoEl: HTMLVideoElement | null = null;
+      let screenReader: ReadableStreamDefaultReader<VideoFrameLike> | null = null;
+      let camReader: ReadableStreamDefaultReader<VideoFrameLike> | null = null;
+      let stopTicker: (() => void) | null = null;
+      let useTrackProcessor = typeof TrackProcessor === 'function';
 
-      compositeVideoElsRef.current = [screenVideoEl, camVideoEl];
+      compositorCleanupRef.current = () => {
+        compositorCancelled = true;
+        if (stopTicker) {
+          stopTicker();
+          stopTicker = null;
+        }
+        if (screenReader) void screenReader.cancel().catch(() => {});
+        if (camReader) void camReader.cancel().catch(() => {});
+        if (screenFrameHolder.current) {
+          try {
+            screenFrameHolder.current.close();
+          } catch {
+            // Ignore close failure
+          }
+          screenFrameHolder.current = null;
+        }
+        if (camFrameHolder.current) {
+          try {
+            camFrameHolder.current.close();
+          } catch {
+            // Ignore close failure
+          }
+          camFrameHolder.current = null;
+        }
+        if (screenVideoEl) {
+          screenVideoEl.pause();
+          screenVideoEl.srcObject = null;
+        }
+        if (camVideoEl) {
+          camVideoEl.pause();
+          camVideoEl.srcObject = null;
+        }
+        if (compositorHost && compositorHost.parentNode) {
+          compositorHost.parentNode.removeChild(compositorHost);
+        }
+      };
 
-      await Promise.all([
-        waitForVideoReady(screenVideoEl),
-        waitForVideoReady(camVideoEl),
-      ]);
+      if (useTrackProcessor && TrackProcessor) {
+        try {
+          const screenProcessor = new TrackProcessor({ track: mainVideoTrack });
+          const camProcessor = new TrackProcessor({ track: camTrack });
+          screenReader = screenProcessor.readable.getReader();
+          camReader = camProcessor.readable.getReader();
+
+          let resolveFirstScreen: (() => void) | null = null;
+          const firstScreenPromise = new Promise<void>((resolve) => {
+            resolveFirstScreen = resolve;
+            window.setTimeout(resolve, 1800);
+          });
+
+          const pumpReader = async (
+            reader: ReadableStreamDefaultReader<VideoFrameLike>,
+            onFrame: (frame: VideoFrameLike) => void
+          ) => {
+            try {
+              while (!compositorCancelled) {
+                const { value, done } = await reader.read();
+                if (done || !value) break;
+                if (compositorCancelled) {
+                  try {
+                    value.close();
+                  } catch {
+                    // Ignore close failure
+                  }
+                  break;
+                }
+                onFrame(value);
+              }
+            } catch {
+              // Track ended or cancelled
+            }
+          };
+
+          void pumpReader(screenReader, (frame) => {
+            const prev = screenFrameHolder.current;
+            screenFrameHolder.current = frame;
+            if (prev) {
+              try {
+                prev.close();
+              } catch {
+                // Ignore close failure
+              }
+            }
+            if (resolveFirstScreen) {
+              resolveFirstScreen();
+              resolveFirstScreen = null;
+            }
+          });
+
+          void pumpReader(camReader, (frame) => {
+            const prev = camFrameHolder.current;
+            camFrameHolder.current = frame;
+            if (prev) {
+              try {
+                prev.close();
+              } catch {
+                // Ignore close failure
+              }
+            }
+          });
+
+          await firstScreenPromise;
+          if (
+            compositorCancelled ||
+            isCancellingRef.current ||
+            (mainVideoTrack.readyState as MediaStreamTrackState) === 'ended'
+          ) {
+            cleanupStreams();
+            return;
+          }
+          if (!screenFrameHolder.current) {
+            // Fall back to DOM-mounted <video> elements if TrackProcessor didn't yield a frame yet
+            useTrackProcessor = false;
+            void screenReader.cancel().catch(() => {});
+            void camReader.cancel().catch(() => {});
+            screenReader = null;
+            camReader = null;
+          }
+        } catch {
+          useTrackProcessor = false;
+          if (screenReader) void screenReader.cancel().catch(() => {});
+          if (camReader) void camReader.cancel().catch(() => {});
+          screenReader = null;
+          camReader = null;
+        }
+      }
+
+      if (!useTrackProcessor) {
+        screenVideoEl = document.createElement('video');
+        screenVideoEl.srcObject = new MediaStream([mainVideoTrack]);
+        screenVideoEl.muted = true;
+        screenVideoEl.playsInline = true;
+        screenVideoEl.autoplay = true;
+
+        camVideoEl = document.createElement('video');
+        camVideoEl.srcObject = activeWebcamStreamForRecording;
+        camVideoEl.muted = true;
+        camVideoEl.playsInline = true;
+        camVideoEl.autoplay = true;
+
+        if (compositorHost) {
+          compositorHost.appendChild(screenVideoEl);
+          compositorHost.appendChild(camVideoEl);
+        }
+
+        await screenVideoEl.play().catch(() => {});
+        await camVideoEl.play().catch(() => {});
+
+        await Promise.all([
+          waitForVideoReady(screenVideoEl),
+          waitForVideoReady(camVideoEl),
+        ]);
+
+        if (
+          compositorCancelled ||
+          isCancellingRef.current ||
+          (mainVideoTrack.readyState as MediaStreamTrackState) === 'ended'
+        ) {
+          cleanupStreams();
+          return;
+        }
+      }
+
+      const initialSourceWidth =
+        screenFrameHolder.current?.displayWidth ||
+        screenFrameHolder.current?.codedWidth ||
+        screenVideoEl?.videoWidth ||
+        trackSettings.width ||
+        1280;
+      const initialSourceHeight =
+        screenFrameHolder.current?.displayHeight ||
+        screenFrameHolder.current?.codedHeight ||
+        screenVideoEl?.videoHeight ||
+        trackSettings.height ||
+        720;
 
       const { width: canvasWidth, height: canvasHeight } =
         resolveCanvasDimensions(
-          screenVideoEl.videoWidth || trackSettings.width || 1280,
-          screenVideoEl.videoHeight || trackSettings.height || 720,
+          initialSourceWidth,
+          initialSourceHeight,
           width,
           height
         );
@@ -820,7 +1090,10 @@ export function useScreenRecorder({
       const canvas = document.createElement('canvas');
       canvas.width = canvasWidth;
       canvas.height = canvasHeight;
-      const ctx = canvas.getContext('2d');
+      if (compositorHost) {
+        compositorHost.appendChild(canvas);
+      }
+      const ctx = canvas.getContext('2d', { alpha: false });
 
       const pipRatio =
         config.pipSize === 'large'
@@ -829,18 +1102,76 @@ export function useScreenRecorder({
             ? 0.22
             : 0.16;
 
+      let capturedCanvasTrack: (MediaStreamTrack & { requestFrame?: () => void }) | null =
+        null;
+
       const drawCompositedFrame = (forceDraw = false) => {
-        if (!ctx) return;
+        if (!ctx || compositorCancelled) return;
         if (!forceDraw && stateRef.current === 'paused') return;
 
-        if (screenVideoEl.readyState >= 2 && screenVideoEl.videoWidth > 0) {
-          drawContainVideo(ctx, screenVideoEl, canvasWidth, canvasHeight);
-        } else {
+        let drewScreen = false;
+        const activeScreenFrame = screenFrameHolder.current;
+        if (useTrackProcessor && activeScreenFrame) {
+          const sw = activeScreenFrame.displayWidth || activeScreenFrame.codedWidth || 0;
+          const sh = activeScreenFrame.displayHeight || activeScreenFrame.codedHeight || 0;
+          if (sw > 0 && sh > 0) {
+            try {
+              drawContainSource(
+                ctx,
+                activeScreenFrame as unknown as CanvasImageSource,
+                sw,
+                sh,
+                canvasWidth,
+                canvasHeight
+              );
+              drewScreen = true;
+            } catch {
+              drewScreen = false;
+            }
+          }
+        } else if (screenVideoEl) {
+          if (screenVideoEl.paused && screenVideoEl.readyState >= 2) {
+            void screenVideoEl.play().catch(() => {});
+          }
+          if (screenVideoEl.readyState >= 2 && screenVideoEl.videoWidth > 0) {
+            drawContainSource(
+              ctx,
+              screenVideoEl,
+              screenVideoEl.videoWidth,
+              screenVideoEl.videoHeight,
+              canvasWidth,
+              canvasHeight
+            );
+            drewScreen = true;
+          }
+        }
+
+        if (!drewScreen) {
           ctx.fillStyle = '#08090C';
           ctx.fillRect(0, 0, canvasWidth, canvasHeight);
         }
 
-        if (camVideoEl.readyState >= 2 && camVideoEl.videoWidth > 0) {
+        const activeCamFrame = camFrameHolder.current;
+        const camSource: CanvasImageSource | null =
+          useTrackProcessor && activeCamFrame
+            ? (activeCamFrame as unknown as CanvasImageSource)
+            : camVideoEl && camVideoEl.readyState >= 2 && camVideoEl.videoWidth > 0
+              ? camVideoEl
+              : null;
+        const camW =
+          useTrackProcessor && activeCamFrame
+            ? activeCamFrame.displayWidth || activeCamFrame.codedWidth || 0
+            : camVideoEl?.videoWidth || 0;
+        const camH =
+          useTrackProcessor && activeCamFrame
+            ? activeCamFrame.displayHeight || activeCamFrame.codedHeight || 0
+            : camVideoEl?.videoHeight || 0;
+
+        if (camVideoEl && camVideoEl.paused && camVideoEl.readyState >= 2) {
+          void camVideoEl.play().catch(() => {});
+        }
+
+        if (camSource && camW > 0 && camH > 0) {
           const pipW = Math.round(canvasWidth * pipRatio);
           const pipH = Math.round((pipW * 9) / 16);
           const margin = Math.round(canvasWidth * 0.022);
@@ -874,7 +1205,7 @@ export function useScreenRecorder({
           ctx.beginPath();
           ctx.roundRect(x, y, pipW, pipH, radius);
           ctx.clip();
-          drawCoverVideo(ctx, camVideoEl, x, y, pipW, pipH);
+          drawCoverSource(ctx, camSource, camW, camH, x, y, pipW, pipH);
           ctx.restore();
 
           ctx.save();
@@ -885,19 +1216,37 @@ export function useScreenRecorder({
           ctx.stroke();
           ctx.restore();
         }
+
+        if (capturedCanvasTrack && typeof capturedCanvasTrack.requestFrame === 'function') {
+          try {
+            capturedCanvasTrack.requestFrame();
+          } catch {
+            // Ignore if track already stopped
+          }
+        }
       };
 
       // Render initial frame before starting captureStream
       drawCompositedFrame(true);
-      const frameIntervalMs = Math.max(16, Math.round(1000 / settings.fps));
-      stopCompositeTickerRef.current = createCompositeTicker(
-        frameIntervalMs,
-        () => drawCompositedFrame(false)
-      );
-
       const capturedCanvasStream = canvas.captureStream(settings.fps);
       canvasStreamRef.current = capturedCanvasStream;
       outputVideoTracks = capturedCanvasStream.getVideoTracks();
+      capturedCanvasTrack = (outputVideoTracks[0] ?? null) as
+        | (MediaStreamTrack & { requestFrame?: () => void })
+        | null;
+
+      if (capturedCanvasTrack && 'contentHint' in capturedCanvasTrack) {
+        try {
+          capturedCanvasTrack.contentHint = 'motion';
+        } catch {
+          // Ignore if read-only
+        }
+      }
+
+      const frameIntervalMs = Math.max(16, Math.round(1000 / settings.fps));
+      stopTicker = createCompositeTicker(frameIntervalMs, () =>
+        drawCompositedFrame(false)
+      );
     }
 
     const finalStream = new MediaStream([
@@ -906,12 +1255,18 @@ export function useScreenRecorder({
     ]);
     finalStreamRef.current = finalStream;
 
+    const mimeType =
+      resolveSupportedMimeType(
+        settings.preferredMimeType,
+        finalAudioTracks.length > 0
+      ) || initialMimeCheck;
+
     const videoBitsPerSecond =
       settings.resolution === '1080p' || settings.resolution === 'native'
         ? settings.fps === 60
-          ? 6_000_000
-          : 4_000_000
-        : 2_500_000;
+          ? 5_500_000
+          : 3_500_000
+        : 2_200_000;
     const audioBitsPerSecond = settings.audioQuality === 'high' ? 192_000 : 128_000;
 
     let recorder: MediaRecorder;
@@ -1144,6 +1499,7 @@ export function useScreenRecorder({
     statusNotice,
     lastSavedId,
     latestPreview,
+    displayCaptureBlockedInIframe,
     clearError: () => setErrorMessage(null),
     clearStatusNotice: () => setStatusNotice(null),
     dismissLatestPreview: revokeLatestPreview,

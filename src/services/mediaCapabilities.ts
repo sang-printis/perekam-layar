@@ -14,14 +14,14 @@ export function getSupportedCodecs(): CodecSupportOption[] {
     description: string;
   }> = [
     {
-      mimeType: 'video/webm;codecs=vp9,opus',
-      label: 'WebM (VP9 + Opus)',
-      description: 'Kompresi modern dengan ketajaman teks layar tinggi.',
-    },
-    {
       mimeType: 'video/webm;codecs=vp8,opus',
       label: 'WebM (VP8 + Opus)',
-      description: 'Kompatibilitas luas dengan beban encoding ringan.',
+      description: 'Perekaman mulus real-time dengan kompatibilitas tinggi di laptop.',
+    },
+    {
+      mimeType: 'video/webm;codecs=vp9,opus',
+      label: 'WebM (VP9 + Opus)',
+      description: 'Kompresi modern dengan ketajaman teks tinggi (butuh CPU/GPU lebih kuat).',
     },
     {
       mimeType: 'video/webm',
@@ -41,7 +41,10 @@ export function getSupportedCodecs(): CodecSupportOption[] {
   }));
 }
 
-export function resolveSupportedMimeType(preferred: VideoCodecFormat): string {
+export function resolveSupportedMimeType(
+  preferred: VideoCodecFormat,
+  hasAudio = true
+): string {
   if (
     typeof window === 'undefined' ||
     !('MediaRecorder' in window) ||
@@ -50,15 +53,38 @@ export function resolveSupportedMimeType(preferred: VideoCodecFormat): string {
     return '';
   }
 
+  if (!hasAudio) {
+    const videoOnlyPreferred =
+      preferred === 'video/webm;codecs=vp9,opus'
+        ? 'video/webm;codecs=vp9'
+        : preferred === 'video/webm;codecs=vp8,opus'
+          ? 'video/webm;codecs=vp8'
+          : preferred;
+
+    const videoOnlyCandidates: string[] = [
+      videoOnlyPreferred,
+      'video/webm;codecs=vp8',
+      'video/webm;codecs=vp9',
+      'video/webm',
+    ];
+
+    for (const candidate of videoOnlyCandidates) {
+      if (MediaRecorder.isTypeSupported(candidate)) {
+        return candidate;
+      }
+    }
+    return '';
+  }
+
   if (MediaRecorder.isTypeSupported(preferred)) {
     return preferred;
   }
 
   const fallbacks: string[] = [
-    'video/webm;codecs=vp9,opus',
     'video/webm;codecs=vp8,opus',
-    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp9,opus',
     'video/webm;codecs=vp8',
+    'video/webm;codecs=vp9',
     'video/webm',
   ];
 
