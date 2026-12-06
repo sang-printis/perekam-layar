@@ -6,6 +6,7 @@ import { GalleryView } from './components/gallery/GalleryView';
 import { VideoPlayerModal } from './components/gallery/VideoPlayerModal';
 import { Sidebar } from './components/layout/Sidebar';
 import { TopBar } from './components/layout/TopBar';
+import { OfflineIndicator } from './components/pwa/OfflineIndicator';
 import { DesktopSourcePickerModal } from './components/recorder/DesktopSourcePickerModal';
 import { RecorderView } from './components/recorder/RecorderView';
 import { SettingsView } from './components/settings/SettingsView';
@@ -492,6 +493,8 @@ export default function App() {
         onDownload={handleDownloadById}
         onDelete={removeRecording}
       />
+
+      <OfflineIndicator />
     </div>
   );
 }

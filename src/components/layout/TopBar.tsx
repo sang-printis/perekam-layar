@@ -1,5 +1,6 @@
 import { Menu, Square, Video } from 'lucide-react';
 import { formatDuration } from '../../utils/formatters';
+import { PWAInstallButton } from '../pwa/PWAInstallButton';
 import type { NavTab, RecordingState } from '../../types/recorder';
 
 interface TopBarProps {
@@ -57,6 +58,7 @@ export function TopBar({
       </div>
 
       <div className="flex items-center gap-3 shrink-0">
+        <PWAInstallButton />
         {isLive ? (
           <div className="flex items-center gap-3">
             <button
